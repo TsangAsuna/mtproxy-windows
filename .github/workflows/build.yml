@@ -1,0 +1,54 @@
+name: build-windows
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  windows-build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Syntax check
+        run: python -m py_compile mtprotoproxy.py config.example.py tests/smoke_test.py
+
+      - name: Smoke test (source)
+        run: python tests/smoke_test.py
+
+      - name: Install PyInstaller
+        run: python -m pip install --upgrade pyinstaller
+
+      - name: Build exe
+        run: pyinstaller --onefile --name mtprotoproxy --distpath dist --workpath build --specpath build mtprotoproxy.py
+
+      - name: Smoke test (exe)
+        run: python tests/smoke_test.py --exe dist/mtprotoproxy.exe
+
+      - name: Package zip
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path pkg | Out-Null
+          Copy-Item mtprotoproxy.py, config.example.py, start.cmd, install-task.ps1, uninstall-task.ps1, README.md, LICENSE pkg
+          Copy-Item dist/mtprotoproxy.exe pkg
+          Compress-Archive -Path pkg/* -DestinationPath mtproxy-windows.zip -Force
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mtproxy-windows
+          path: mtproxy-windows.zip
+
+      - name: Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: mtproxy-windows.zip

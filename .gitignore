@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+build/
+dist/
+pkg/
+mtproxy-windows.zip
+config.py
+*.spec
