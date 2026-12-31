@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Smoke test: start mtprotoproxy on 127.0.0.1:<free port>, wait for LISTEN, check tg:// links."""
+"""Smoke test: start mtprotoproxy, wait for LISTEN, verify tg:// links, then kill the whole process tree."""
 import argparse
 import os
 import socket
@@ -10,6 +10,7 @@ import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TEST_SECRET = "0123456789abcdef0123456789abcdef"
+IS_WIN = sys.platform == "win32"
 
 
 def free_port():
@@ -20,6 +21,20 @@ def free_port():
     return p
 
 
+def kill_tree(proc):
+    """PyInstaller onefile re-execs itself, so the listening process is a child of proc."""
+    if proc.poll() is None:
+        if IS_WIN:
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        else:
+            proc.terminate()
+    try:
+        proc.wait(timeout=15)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--exe", default=None)
@@ -27,6 +42,7 @@ def main():
 
     port = free_port()
     cfg = os.path.join(tempfile.gettempdir(), "mtproxy_smoke_%d.py" % os.getpid())
+    log = os.path.join(tempfile.gettempdir(), "mtproxy_smoke_%d.log" % os.getpid())
     with open(cfg, "w", encoding="utf-8") as f:
         f.write(
             "PORT = %d\n"
@@ -37,18 +53,15 @@ def main():
             "LISTEN_ADDR_IPV6 = ''\n" % (port, TEST_SECRET)
         )
 
-    if args.exe:
-        cmd = [args.exe, cfg]
-    else:
-        cmd = [sys.executable, os.path.join(ROOT, "mtprotoproxy.py"), cfg]
+    cmd = [args.exe, cfg] if args.exe else [sys.executable, os.path.join(ROOT, "mtprotoproxy.py"), cfg]
 
-    proc = subprocess.Popen(cmd, cwd=ROOT, stdout=subprocess.PIPE,
-                            stderr=subprocess.STDOUT, text=True,
-                            encoding="utf-8", errors="replace")
+    # Redirect to a file: a pipe would stay open in the re-exec'd child and block communicate().
+    with open(log, "w", encoding="utf-8", errors="replace") as lf:
+        proc = subprocess.Popen(cmd, cwd=ROOT, stdout=lf, stderr=subprocess.STDOUT)
+
     ok = False
-    out = ""
     try:
-        deadline = time.time() + 60
+        deadline = time.time() + 90
         while time.time() < deadline:
             if proc.poll() is not None:
                 break
@@ -58,37 +71,40 @@ def main():
                     break
             except OSError:
                 time.sleep(0.3)
-        time.sleep(0.5)
-        proc.terminate()
-        try:
-            out, _ = proc.communicate(timeout=10)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            out, _ = proc.communicate()
+        time.sleep(1.0)
     finally:
-        if proc.poll() is None:
-            proc.kill()
+        kill_tree(proc)
 
-    out = out or ""
+    with open(log, "r", encoding="utf-8", errors="replace") as f:
+        out = f.read()
     print(out[:4000])
+
     if not ok:
         print("SMOKE FAIL: port %d never listened" % port)
+        dump_port(port)
         sys.exit(1)
-    needles = [
-        "tg://proxy?",
-        "secret=" + TEST_SECRET,
-        "secret=dd" + TEST_SECRET,
-        "secret=ee" + TEST_SECRET,
-    ]
+
+    needles = ["tg://proxy?", "secret=" + TEST_SECRET, "secret=dd" + TEST_SECRET, "secret=ee" + TEST_SECRET]
     for n in needles:
         if n not in out:
             print("SMOKE FAIL: missing %r in output" % n)
             sys.exit(1)
+
     print("SMOKE OK port=%d" % port)
-    try:
-        os.remove(cfg)
-    except OSError:
-        pass
+    for p in (cfg, log):
+        try:
+            os.remove(p)
+        except OSError:
+            pass
+
+
+def dump_port(port):
+    if not IS_WIN:
+        return
+    r = subprocess.run(["netstat", "-ano"], capture_output=True, text=True, errors="replace")
+    for line in r.stdout.splitlines():
+        if (":%d " % port) in line:
+            print("STALE LISTENER:", line.strip())
 
 
 if __name__ == "__main__":
